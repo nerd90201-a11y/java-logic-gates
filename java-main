@@ -1,0 +1,277 @@
+import pygame
+import math
+import time
+from enum import Enum
+
+# --- Constants & Theme ---
+WIN_SIZE = (1280, 800)
+TOOLBOX_W = 240
+FPS = 60
+SIM_TICK = 1.0 # Clock cycle in seconds
+
+# Hardware Color Palette
+CLR_BG = (12, 14, 18)
+CLR_GRID = (25, 28, 32)
+CLR_TOOLBOX = (28, 31, 38)
+CLR_ACCENT = (0, 180, 255)
+CLR_ON = (0, 255, 180)
+CLR_OFF = (60, 65, 75)
+CLR_WIRE_ACTIVE = (0, 255, 255)
+CLR_WIRE_IDLE = (45, 48, 55)
+
+class NodeType(Enum):
+    # Logic
+    AND = 1; OR = 2; XOR = 3; NOT = 4; NAND = 5
+    # I/O
+    LEVER = 10; BUTTON = 11; CLOCK = 12
+    # Advanced / Memory
+    D_FLIP_FLOP = 20; COUNTER_4BIT = 21; DELAY = 22; ALU = 23
+    # Display / Motion
+    NUM_DISPLAY = 30; RGB_SCREEN = 31; PISTON = 40
+
+class Pin:
+    def __init__(self, parent, is_input, offset_y, label=""):
+        self.parent = parent
+        self.is_input = is_input
+        self.offset_y = offset_y
+        self.label = label
+        self.state = False
+        self.connection = None # (SourceComponent, PinIndex)
+
+class Component:
+    def __init__(self, n_type, x, y, font):
+        self.type = n_type
+        self.rect = pygame.Rect(x, y, 120, 100)
+        self.font = font
+        self.inputs, self.outputs = [], []
+        self.data = 0
+        self.last_clk = False
+        self.buffer = []
+        
+        # Animation states (Smooth transitions)
+        self.anim_state = 0.0 # Used for switches, buttons, pistons
+        self.glow_alpha = 0   # Pulses when logic is active
+        
+        self.setup_pins()
+
+    def setup_pins(self):
+        t = self.type
+        if t in [NodeType.AND, NodeType.OR, NodeType.XOR, NodeType.NAND]:
+            self.inputs = [Pin(self,True,35,"A"), Pin(self,True,65,"B")]
+            self.outputs = [Pin(self,False,50,"Q")]
+        elif t == NodeType.NOT:
+            self.inputs = [Pin(self,True,50,"IN")]
+            self.outputs = [Pin(self,False,50,"OUT")]
+        elif t in [NodeType.LEVER, NodeType.BUTTON, NodeType.CLOCK]:
+            self.outputs = [Pin(self,False,50,"PWR")]
+        elif t == NodeType.D_FLIP_FLOP:
+            self.inputs = [Pin(self,True,35,"D"), Pin(self,True,65,"CLK")]
+            self.outputs = [Pin(self,False,50,"Q")]
+        elif t == NodeType.COUNTER_4BIT:
+            self.inputs = [Pin(self,True,50,"CLK")]
+            self.outputs = [Pin(self,False,20,"b0"), Pin(self,False,40,"b1"), Pin(self,False,60,"b2"), Pin(self,False,80,"b3")]
+        elif t == NodeType.ALU:
+            self.rect.height = 130
+            self.inputs = [Pin(self,True,30,"A"), Pin(self,True,60,"B"), Pin(self,True,90,"OP")]
+            self.outputs = [Pin(self,False,45,"SUM"), Pin(self,False,75,"CRY")]
+        elif t == NodeType.NUM_DISPLAY:
+            self.rect.size = (100, 140)
+            self.inputs = [Pin(self,True,30,"1"), Pin(self,True,55,"2"), Pin(self,True,80,"4"), Pin(self,True,105,"8")]
+        elif t == NodeType.PISTON:
+            self.inputs = [Pin(self,True,50,"EXT")]
+        elif t == NodeType.DELAY:
+            self.inputs = [Pin(self,True,50,"IN")]
+            self.outputs = [Pin(self,False,50,"OUT")]
+
+    def update_logic(self):
+        # 1. Pull Input Data
+        for p in self.inputs:
+            if p.connection:
+                src, idx = p.connection
+                p.state = src.outputs[idx].state
+            else: p.state = False
+
+        # 2. Process Behavior
+        t = self.type
+        if t == NodeType.AND: self.outputs[0].state = self.inputs[0].state and self.inputs[1].state
+        elif t == NodeType.OR:  self.outputs[0].state = self.inputs[0].state or self.inputs[1].state
+        elif t == NodeType.XOR: self.outputs[0].state = self.inputs[0].state ^ self.inputs[1].state
+        elif t == NodeType.NOT: self.outputs[0].state = not self.inputs[0].state
+        elif t == NodeType.NAND: self.outputs[0].state = not (self.inputs[0].state and self.inputs[1].state)
+        elif t == NodeType.D_FLIP_FLOP:
+            clk = self.inputs[1].state
+            if clk and not self.last_clk: self.data = 1 if self.inputs[0].state else 0
+            self.outputs[0].state = bool(self.data); self.last_clk = clk
+        elif t == NodeType.COUNTER_4BIT:
+            clk = self.inputs[0].state
+            if clk and not self.last_clk: self.data = (self.data + 1) % 16
+            for i in range(4): self.outputs[i].state = bool((self.data >> i) & 1)
+            self.last_clk = clk
+        elif t == NodeType.ALU:
+            a, b, op = self.inputs[0].state, self.inputs[1].state, self.inputs[2].state
+            self.outputs[0].state = (a ^ b) if not op else (a and b)
+            self.outputs[1].state = (a and b)
+        elif t == NodeType.DELAY:
+            self.buffer.append((time.time(), self.inputs[0].state))
+            if time.time() - self.buffer[0][0] >= 1.0:
+                self.outputs[0].state = self.buffer.pop(0)[1]
+
+    def animate(self):
+        # Smooth interpolation for all physical parts
+        target = 1.0 if any(o.state for o in self.outputs) or (self.type == NodeType.PISTON and self.inputs[0].state) else 0.0
+        self.anim_state += (target - self.anim_state) * 0.15
+        
+        # Glow logic
+        if any(o.state for o in self.outputs): self.glow_alpha = min(255, self.glow_alpha + 20)
+        else: self.glow_alpha = max(0, self.glow_alpha - 10)
+
+    def render(self, surface, cam):
+        r = self.rect.move(cam)
+        
+        # Hardware Frame
+        frame_clr = (40, 44, 52)
+        if self.type == NodeType.RGB_SCREEN:
+            frame_clr = (255 if self.inputs[0].state else 10, 255 if self.inputs[1].state else 10, 255 if self.inputs[2].state else 10)
+        
+        pygame.draw.rect(surface, frame_clr, r, border_radius=12)
+        pygame.draw.rect(surface, (80, 90, 110), r, 2, border_radius=12)
+        
+        # Label
+        title = self.font.render(self.type.name.replace("_"," "), True, (200, 210, 230))
+        surface.blit(title, (r.x + 10, r.y + 6))
+
+        # --- Unique Animations ---
+        if self.type == NodeType.LEVER:
+            base = pygame.Rect(r.centerx-20, r.centery-8, 40, 16)
+            pygame.draw.rect(surface, (20,22,26), base, border_radius=8)
+            handle_x = base.x + 2 + (self.anim_state * 26)
+            pygame.draw.circle(surface, (200, 210, 220), (int(handle_x + 5), base.centery), 10)
+        
+        elif self.type == NodeType.BUTTON:
+            btn_r = pygame.Rect(r.centerx-15, r.centery-15, 30, 30)
+            depth = int(self.anim_state * 5)
+            pygame.draw.rect(surface, (220, 60, 60), btn_r.move(0, depth), border_radius=15)
+
+        elif self.type == NodeType.PISTON:
+            pygame.draw.rect(surface, (50, 52, 60), (r.x+15, r.y+40, 30, 30)) # Housing
+            ext_w = int(self.anim_state * 45)
+            pygame.draw.rect(surface, (180, 190, 200), (r.x+45, r.y+48, ext_w, 14)) # Arm
+            pygame.draw.rect(surface, (120, 80, 50), (r.x+45+ext_w, r.y+35, 12, 40)) # Head
+
+        elif self.type == NodeType.NUM_DISPLAY:
+            val = sum([self.inputs[i].state * (2**i) for i in range(min(4, len(self.inputs)))])
+            txt = pygame.font.SysFont("Consolas", 64, bold=True).render(str(val % 10), True, CLR_ON)
+            surface.blit(txt, (r.centerx-18, r.centery-15))
+
+        # Pins
+        for p in self.inputs: pygame.draw.circle(surface, CLR_ON if p.state else CLR_OFF, (r.left, r.top + p.offset_y), 7)
+        for p in self.outputs: pygame.draw.circle(surface, CLR_ON if p.state else CLR_OFF, (r.right, r.top + p.offset_y), 7)
+
+class NovaEngine:
+    def __init__(self):
+        pygame.init()
+        self.screen = pygame.display.set_mode(WIN_SIZE, pygame.DOUBLEBUF)
+        pygame.display.set_caption("Nova Circuit OS v4.0 - Master Build")
+        self.font = pygame.font.SysFont("Segoe UI", 12, bold=True)
+        self.font_ui = pygame.font.SysFont("Segoe UI", 16)
+        
+        self.components = []
+        self.cam = pygame.Vector2(0, 0)
+        self.toolbox_open = True
+        self.dragging = None
+        self.wire_start = None # (Comp, PinIdx)
+        self.panning = False
+        self.delete_mode = False
+
+    def run(self):
+        clock = pygame.time.Clock()
+        while True:
+            dt = clock.tick(FPS)
+            m_pos = pygame.Vector2(pygame.mouse.get_pos())
+            world_m = m_pos - self.cam
+
+            for event in pygame.event.get():
+                if event.type == pygame.QUIT: return
+                
+                if event.type == pygame.KEYDOWN:
+                    if event.key == pygame.K_t: self.toolbox_open = not self.toolbox_open
+                    if event.key == pygame.K_x: self.delete_mode = not self.delete_mode
+                
+                if event.type == pygame.MOUSEBUTTONDOWN:
+                    if event.button == 1: # Action
+                        if self.toolbox_open and m_pos.x < TOOLBOX_W:
+                            idx = int(m_pos.y // 50)
+                            types = list(NodeType)
+                            if idx < len(types): self.components.append(Component(types[idx], world_m.x, world_m.y, self.font))
+                        elif self.delete_mode:
+                            self.components = [c for c in self.components if not c.rect.collidepoint(world_m)]
+                        else:
+                            # Wiring/Interaction Logic
+                            for c in self.components:
+                                r = c.rect.move(self.cam)
+                                for i, p in enumerate(c.outputs):
+                                    if m_pos.distance_to((r.right, r.top + p.offset_y)) < 15: self.wire_start = (c, i); break
+                                for i, p in enumerate(c.inputs):
+                                    if m_pos.distance_to((r.left, r.top + p.offset_y)) < 15 and self.wire_start:
+                                        p.connection = self.wire_start; self.wire_start = None; break
+                                if c.rect.collidepoint(world_m):
+                                    if c.type == NodeType.LEVER: c.outputs[0].state = not c.outputs[0].state
+                                    if c.type == NodeType.BUTTON: c.outputs[0].state = True
+                                    self.dragging = c
+                    elif event.button == 3: self.panning = True; pygame.mouse.get_rel()
+
+                if event.type == pygame.MOUSEBUTTONUP:
+                    self.dragging = None; self.panning = False
+                    for c in self.components: 
+                        if c.type == NodeType.BUTTON: c.outputs[0].state = False
+
+            # --- Logic & Simulation ---
+            if self.panning: self.cam += pygame.Vector2(pygame.mouse.get_rel())
+            if self.dragging: self.dragging.rect.center = world_m
+            
+            sim_clk = (time.time() % SIM_TICK) > (SIM_TICK/2)
+            for c in self.components:
+                if c.type == NodeType.CLOCK: c.outputs[0].state = sim_clk
+                c.update_logic()
+                c.animate()
+
+            # --- Master Render ---
+            self.screen.fill(CLR_BG)
+            
+            # 1. Grid
+            grid = 60
+            for x in range(int(self.cam.x % grid), WIN_SIZE[0], grid): pygame.draw.line(self.screen, CLR_GRID, (x,0), (x, WIN_SIZE[1]))
+            for y in range(int(self.cam.y % grid), WIN_SIZE[1], grid): pygame.draw.line(self.screen, CLR_GRID, (0,y), (WIN_SIZE[0], y))
+            
+            # 2. Wires
+            for c in self.components:
+                for p in c.inputs:
+                    if p.connection:
+                        src, idx = p.connection
+                        p1 = pygame.Vector2(src.rect.right, src.rect.top + src.outputs[idx].offset_y) + self.cam
+                        p2 = pygame.Vector2(c.rect.left, c.rect.top + p.offset_y) + self.cam
+                        color = CLR_WIRE_ACTIVE if src.outputs[idx].state else CLR_WIRE_IDLE
+                        pygame.draw.line(self.screen, color, p1, p2, 4)
+            
+            if self.wire_start:
+                src, idx = self.wire_start
+                start = pygame.Vector2(src.rect.right, src.rect.top + src.outputs[idx].offset_y) + self.cam
+                pygame.draw.line(self.screen, CLR_ACCENT, start, m_pos, 2)
+
+            # 3. Components
+            for c in self.components: c.render(self.screen, self.cam)
+
+            # 4. Sidebar UI
+            if self.toolbox_open:
+                pygame.draw.rect(self.screen, CLR_TOOLBOX, (0,0,TOOLBOX_W, WIN_SIZE[1]))
+                for i, t in enumerate(list(NodeType)):
+                    pygame.draw.rect(self.screen, (45, 48, 55), (10, i*50+5, TOOLBOX_W-20, 45), border_radius=6)
+                    self.screen.blit(self.font_ui.render(t.name.replace("_"," "), True, (255,255,255)), (25, i*50+15))
+
+            # 5. Status Overlay
+            del_text = "DELETE ACTIVE [X]" if self.delete_mode else "NORMAL MODE [X]"
+            self.screen.blit(self.font_ui.render(del_text, True, (255, 100, 100) if self.delete_mode else (150,150,150)), (WIN_SIZE[0]-180, 20))
+
+            pygame.display.flip()
+
+if __name__ == "__main__": NovaEngine().run()
